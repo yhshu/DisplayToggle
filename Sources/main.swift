@@ -89,6 +89,8 @@ enum Lid {
 
 enum Displays {
     static let key = "knownDisplays"
+    /// Set while the built-in display is off because it was disconnected with the lid closed.
+    static let lidClosedDisableKey = "builtinDisabledBehindLid"
 
     static func active() -> [CGDirectDisplayID] {
         var n: UInt32 = 0
@@ -136,11 +138,13 @@ enum Displays {
 
     @discardableResult
     static func set(_ id: CGDirectDisplayID, enabled: Bool) -> String? {
-        // With the lid closed the system owns the built-in panel; toggling it then leaves it
-        // soft-disabled, and black once the lid opens without an external display.
-        if CGDisplayIsBuiltin(id) != 0 || saved().contains(where: { $0.id == id && $0.builtin == true }), Lid.isClosed {
-            return L("lidClosedError")
-        }
+        // With the lid closed the system owns the built-in panel, so it can't be connected then.
+        // It can be disconnected if it's still active, though: after a remote control session
+        // macOS sometimes keeps the panel online behind the closed lid. That is remembered
+        // (lidClosedDisableKey) so it comes back when the lid opens; see ensureAScreen.
+        let builtin = CGDisplayIsBuiltin(id) != 0 || saved().contains(where: { $0.id == id && $0.builtin == true })
+        let behindLid = builtin && Lid.isClosed
+        if behindLid && (enabled || !active().contains(id)) { return L("lidClosedError") }
         if !enabled {
             let act = active()
             if act.contains(id) && act.count <= 1 { return L("lastDisplay") }
@@ -150,7 +154,9 @@ enum Displays {
         let err = CGSConfigureDisplayEnabled(config, id, enabled)
         guard err == .success else { CGCancelDisplayConfiguration(config); return "\(L("failed")) (\(err.rawValue))" }
         let done = CGCompleteDisplayConfiguration(config, .forSession)
-        return done == .success ? nil : "\(L("failed")) (\(done.rawValue))"
+        guard done == .success else { return "\(L("failed")) (\(done.rawValue))" }
+        if behindLid { UserDefaults.standard.set(true, forKey: lidClosedDisableKey) }
+        return nil
     }
 
     /// Accepts a 1-based index, a display ID, or part of the name.
@@ -436,6 +442,18 @@ func forgetIfGone(_ id: CGDirectDisplayID) -> Bool {
 /// external still waking up doesn't turn on a built-in display the user turned off.
 func ensureAScreen() {
     let act = Displays.active()
+    // A built-in display disconnected behind the closed lid was only a stray one; opening the lid
+    // must light it up as usual, external displays or not.
+    // Only looked at once the lid is open: while it's closed nothing can be done anyway, and the
+    // list of active displays may not have caught up with the disconnect yet.
+    if UserDefaults.standard.bool(forKey: Displays.lidClosedDisableKey), !Lid.isClosed, !screensAsleep {
+        UserDefaults.standard.removeObject(forKey: Displays.lidClosedDisableKey)
+        let off = Displays.saved().filter { Displays.isBuiltin($0) && !act.contains($0.id) }
+        if !off.isEmpty {
+            for d in off { Displays.set(d.id, enabled: true) }
+            return
+        }
+    }
     let off = screensAsleep || Lid.isClosed || act.contains(where: { CGDisplayIsBuiltin($0) == 0 }) ? []
         : Displays.saved().filter { Displays.isBuiltin($0) && !act.contains($0.id) }
     guard !off.isEmpty else { aloneSince = nil; return }
