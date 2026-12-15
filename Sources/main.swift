@@ -27,12 +27,13 @@ func L(_ key: String) -> String {
         "connected": "已连接", "disconnected": "已断开", "main": "主",
         "connect": "连接", "disconnect": "断开",
         "resolution": "分辨率", "refresh": "刷新率", "default": "默认", "modes": "分辨率与刷新率",
-        "brightness": "亮度", "volume": "音量", "unsupported": "不支持",
-        "resetConnections": "重置连接", "forgotten": "未检测到，已移除",
+        "brightness": "亮度", "volume": "音量", "audioOutput": "声音输出", "audioInput": "声音输入", "unsupported": "不支持",
+        "resetConnections": "重置连接", "allDisplays": "所有显示器", "forgotten": "未检测到，已移除",
         "resetTip": "重新检测这台显示器：线还插着就重新连接；已经拔掉就先从列表中移除，以后再插上时会自动重新出现。",
         "resetAllTip": "对所有显示器执行重置：重新连接所有被断开的显示器，并移除已经拔掉线的显示器记录。不会改动分辨率等其他设置。",
         "quit": "退出", "launchAtLogin": "登录时启动", "needsApproval": "需要在系统设置中允许", "approvalTitle": "DisplayToggle 需要你的授权", "approvalBody": "请在「系统设置 → 通用 → 登录项」中允许 DisplayToggle，才能登录时自动启动。", "openSettings": "打开系统设置", "later": "稍后", "language": "语言", "system": "跟随系统",
         "lastDisplay": "不能断开最后一个显示器",
+        "virtual": "虚拟显示器", "virtualError": "这是由其他 App 创建的虚拟显示器，请在那个 App 里关闭它",
         "lidClosed": "已合盖", "lidClosedError": "合盖时无法更改内置显示器",
         "failed": "操作失败",
         "keepAwake": "保持唤醒", "awakeActive": "生效中", "awakeIdle": "未生效", "awakeOff": "已关闭",
@@ -48,12 +49,13 @@ func L(_ key: String) -> String {
         "connected": "Connected", "disconnected": "Disconnected", "main": "Main",
         "connect": "Connect", "disconnect": "Disconnect",
         "resolution": "Resolution", "refresh": "Refresh Rate", "default": "Default", "modes": "Resolution & Refresh Rate",
-        "brightness": "Brightness", "volume": "Volume", "unsupported": "Not supported",
-        "resetConnections": "Reset Connections", "forgotten": "not detected, removed",
+        "brightness": "Brightness", "volume": "Volume", "audioOutput": "Sound Output", "audioInput": "Sound Input", "unsupported": "Not supported",
+        "resetConnections": "Reset Connections", "allDisplays": "All displays", "forgotten": "not detected, removed",
         "resetTip": "Re-check this display: reconnect it if it's still plugged in; if it's been unplugged, remove it from the list until it's plugged back in.",
         "resetAllTip": "Reset every display: reconnect every disconnected display and drop displays that are physically unplugged. Resolution and other settings are left unchanged.",
         "quit": "Quit", "launchAtLogin": "Launch at Login", "needsApproval": "Needs approval in System Settings", "approvalTitle": "DisplayToggle needs your approval", "approvalBody": "Allow DisplayToggle in System Settings → General → Login Items to launch it at login.", "openSettings": "Open System Settings", "later": "Later", "language": "Language", "system": "System Default",
         "lastDisplay": "Can't disconnect the last display",
+        "virtual": "Virtual", "virtualError": "This virtual display belongs to another app; close it from that app",
         "lidClosed": "Lid closed", "lidClosedError": "Can't change the built-in display while the lid is closed",
         "failed": "Operation failed",
         "keepAwake": "Keep Awake", "awakeActive": "Active", "awakeIdle": "Inactive", "awakeOff": "Off",
@@ -74,6 +76,48 @@ struct KnownDisplay: Codable {
     var id: UInt32; var name: String
     /// Remembered while active: CGDisplayIsBuiltin can't be trusted for a display that's disabled.
     var builtin: Bool? = nil
+    /// For an iPad used through Sidecar: the device it was, so its session can be started again.
+    var sidecar: String? = nil
+    /// Remembered while active: a display some app made up (a remote desktop's, say), not a screen.
+    var virtual: Bool? = nil
+}
+
+/// Sidecar through the private SidecarCore framework. An iPad's screen is a session, not a cable:
+/// disabling the display leaves the session running on the iPad, so it has to be ended instead.
+/// Everything is looked up at runtime and simply unavailable if the framework ever changes.
+enum Sidecar {
+    private static let manager: NSObject? = {
+        dlopen("/System/Library/PrivateFrameworks/SidecarCore.framework/SidecarCore", RTLD_LAZY)
+        guard let cls = NSClassFromString("SidecarDisplayManager") as? NSObject.Type else { return nil }
+        let sel = NSSelectorFromString("sharedManager")
+        guard cls.responds(to: sel) else { return nil }
+        return cls.perform(sel)?.takeUnretainedValue() as? NSObject
+    }()
+
+    private static func list(_ key: String) -> [NSObject] {
+        guard let m = manager, m.responds(to: NSSelectorFromString(key)) else { return [] }
+        return m.value(forKey: key) as? [NSObject] ?? []
+    }
+    /// iPads with a session running, and all the ones in reach.
+    static func connected() -> [NSObject] { list("connectedDevices") }
+    static func devices() -> [NSObject] { list("devices") }
+
+    static func identifier(_ dev: NSObject) -> String? {
+        guard dev.responds(to: NSSelectorFromString("identifier")) else { return nil }
+        return dev.value(forKey: "identifier").map { "\($0)" }
+    }
+
+    /// Start or end the session with a device. `done` gets an error text or nil, on the main queue.
+    /// Returns false, without calling `done`, if the framework can't do it.
+    static func set(_ dev: NSObject, connected: Bool, done: @escaping (String?) -> Void) -> Bool {
+        let sel = NSSelectorFromString(connected ? "connectToDevice:completion:" : "disconnectFromDevice:completion:")
+        guard let m = manager, m.responds(to: sel) else { return false }
+        let block: @convention(block) (NSError?) -> Void = { err in
+            DispatchQueue.main.async { done(err.map { "\(L("failed")): \($0.localizedDescription)" }) }
+        }
+        _ = m.perform(sel, with: dev, with: block as AnyObject)
+        return true
+    }
 }
 
 /// Whether the laptop lid is closed (always false on Macs without one).
@@ -106,13 +150,35 @@ enum Displays {
         }?.localizedName
     }
 
+    private static let infoDictionary = sym("/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay",
+        "CoreDisplay_DisplayCreateInfoDictionary", (@convention(c) (CGDirectDisplayID) -> Unmanaged<CFDictionary>?).self)
+
+    /// Whether an active display is one an app created in software. Sidecar's counts as one too.
+    static func isVirtual(_ id: CGDirectDisplayID) -> Bool {
+        guard let info = infoDictionary?(id)?.takeRetainedValue() as NSDictionary? else { return false }
+        return (info["kCGDisplayIsVirtualDevice"] as? NSNumber)?.boolValue ?? false
+    }
+
+    /// A virtual display that belongs to the app that made it (a remote desktop session, a dummy
+    /// display tool): that app decides when it exists, so it isn't ours to disconnect. An iPad on
+    /// Sidecar is the system's own and has a proper way to end its session, so it's left out.
+    static func isAppManaged(_ d: KnownDisplay) -> Bool { d.virtual == true && !isBuiltin(d) && !isSidecar(d) }
+
     /// Known displays, including disabled ones (which vanish from the system list, so we remember them).
     static func known() -> [KnownDisplay] {
         var list = saved()
         for id in active() {
             let n = name(of: id) ?? "Display \(id)", b = CGDisplayIsBuiltin(id) != 0
-            if let i = list.firstIndex(where: { $0.id == id }) { list[i].name = n; list[i].builtin = b }
-            else { list.append(KnownDisplay(id: id, name: n, builtin: b)) }
+            let v = isVirtual(id)
+            if let i = list.firstIndex(where: { $0.id == id }) { list[i].name = n; list[i].builtin = b; list[i].virtual = v }
+            else { list.append(KnownDisplay(id: id, name: n, builtin: b, virtual: v)) }
+        }
+        // A new Sidecar session can come with a new display ID; the row of the ended one goes then.
+        let act = active()
+        if let live = list.first(where: { isSidecar($0) && act.contains($0.id) }) {
+            let old = list.first { isSidecar($0) && !act.contains($0.id) && $0.sidecar != nil }?.sidecar
+            list.removeAll { isSidecar($0) && !act.contains($0.id) }
+            if live.sidecar == nil, let old, let i = list.firstIndex(where: { $0.id == live.id }) { list[i].sidecar = old }
         }
         list = list.filter { !isBuiltin($0) } + list.filter { isBuiltin($0) }  // external displays first
         save(list)
@@ -123,6 +189,41 @@ enum Displays {
         guard let data = UserDefaults.standard.data(forKey: key),
               let list = try? JSONDecoder().decode([KnownDisplay].self, from: data) else { return [] }
         return list
+    }
+
+    /// The SF Symbol for the kind of display. An iPad used through Sidecar is told apart by its
+    /// name ("Sidecar Display (AirPlay)", or the iPad's own), the one thing kept for a disabled display.
+    static func symbol(_ d: KnownDisplay) -> String {
+        if isBuiltin(d) { return "laptopcomputer" }
+        let n = d.name.lowercased()
+        if n.contains("sidecar") || n.contains("ipad") || d.name.contains("随航") { return "ipad.landscape" }
+        if n.contains("airplay") { return "tv" }
+        if d.virtual == true { return "rectangle.dashed" }
+        return "display"
+    }
+
+    static func isSidecar(_ d: KnownDisplay) -> Bool { !isBuiltin(d) && symbol(d) == "ipad.landscape" }
+
+    /// Connect or disconnect an iPad's Sidecar screen by starting or ending its session, which is
+    /// what really takes the iPad out of (or back into) use. Returns false if `d` isn't one or there
+    /// is no session to act on, and the caller should treat it like any other display. Otherwise
+    /// `done` gets an error text or nil once the system has answered, which takes a moment.
+    static func setSession(_ d: KnownDisplay, enabled: Bool, done: @escaping (String?) -> Void) -> Bool {
+        guard isSidecar(d) else { return false }
+        if enabled {
+            // Still in a session, so the display was only disabled (as older versions did): enable it.
+            guard Sidecar.connected().isEmpty else { return false }
+            let all = Sidecar.devices()
+            guard let dev = all.first(where: { d.sidecar != nil && Sidecar.identifier($0) == d.sidecar })
+                ?? (all.count == 1 ? all[0] : nil) else { return false }
+            return Sidecar.set(dev, connected: true, done: done)
+        }
+        let act = active()
+        guard act.contains(d.id), let dev = Sidecar.connected().first else { return false }
+        if act.count <= 1 { done(L("lastDisplay")); return true }
+        var list = saved()
+        if let i = list.firstIndex(where: { $0.id == d.id }) { list[i].sidecar = Sidecar.identifier(dev); save(list) }
+        return Sidecar.set(dev, connected: false, done: done)
     }
 
     static func isBuiltin(_ d: KnownDisplay) -> Bool { d.builtin ?? (CGDisplayIsBuiltin(d.id) != 0) }
@@ -148,6 +249,7 @@ enum Displays {
         if !enabled {
             let act = active()
             if act.contains(id) && act.count <= 1 { return L("lastDisplay") }
+            if act.contains(id), known().contains(where: { $0.id == id && isAppManaged($0) }) { return L("virtualError") }
         }
         var config: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&config) == .success else { return L("failed") }
@@ -379,6 +481,44 @@ enum Audio {
         var a = address(kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal)
         let err = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, &size, &dev)
         return err == noErr && dev != 0 ? dev : nil
+    }
+
+    static func defaultInput() -> AudioObjectID? { defaultDevice(input: true) }
+
+    static func defaultDevice(input: Bool) -> AudioObjectID? {
+        guard input else { return defaultOutput() }
+        var dev = AudioObjectID(0), size = UInt32(MemoryLayout<AudioObjectID>.size)
+        var a = address(kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal)
+        let err = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, &size, &dev)
+        return err == noErr && dev != 0 ? dev : nil
+    }
+
+    /// The devices System Settings would offer for that direction: those with streams that way
+    /// which may be made the default. A device with both a microphone and speakers is in both lists.
+    static func devices(input: Bool) -> [AudioObjectID] {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var a = address(kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal), size = UInt32(0)
+        guard AudioObjectGetPropertyDataSize(system, &a, 0, nil, &size) == noErr, size > 0 else { return [] }
+        var all = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(system, &a, 0, nil, &size, &all) == noErr else { return [] }
+        all = Array(all.prefix(Int(size) / MemoryLayout<AudioObjectID>.size))
+        let scope = input ? kAudioDevicePropertyScopeInput : kAudioDevicePropertyScopeOutput
+        return all.filter { dev in
+            var streams = address(kAudioDevicePropertyStreams, scope), n = UInt32(0)
+            guard AudioObjectGetPropertyDataSize(dev, &streams, 0, nil, &n) == noErr, n > 0 else { return false }
+            var can = address(kAudioDevicePropertyDeviceCanBeDefaultDevice, scope)
+            var flag = UInt32(0), flagSize = UInt32(MemoryLayout<UInt32>.size)
+            return AudioObjectGetPropertyData(dev, &can, 0, nil, &flagSize, &flag) == noErr && flag != 0
+        }
+    }
+
+    @discardableResult
+    static func setDefault(_ dev: AudioObjectID, input: Bool) -> Bool {
+        var a = address(input ? kAudioHardwarePropertyDefaultInputDevice : kAudioHardwarePropertyDefaultOutputDevice,
+                        kAudioObjectPropertyScopeGlobal)
+        var d = dev
+        return AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil,
+                                          UInt32(MemoryLayout<AudioObjectID>.size), &d) == noErr
     }
 
     static func name(_ dev: AudioObjectID) -> String? {
@@ -640,12 +780,27 @@ enum KeepAwake {
 
 // MARK: - Menu bar app
 
+/// The first of these SF Symbols the system has (newer names first), sized for a menu row.
+func menuSymbol(_ names: String...) -> NSImage? {
+    for n in names {
+        if let i = NSImage(systemSymbolName: n, accessibilityDescription: nil) {
+            return i.withSymbolConfiguration(.init(pointSize: 14, weight: .regular))
+        }
+    }
+    return nil
+}
+
 /// A display's header row: name and status on the left, icon buttons on the right.
 final class DisplayHeaderView: NSView {
+    /// Where the text starts, after the icon column. Sliders below a row start here too, in line
+    /// with a standard menu item indented one level.
+    static let textX: CGFloat = 32
     struct Button { let symbol: String; let tip: String; let tint: NSColor; let action: () -> Void }
     private let buttons: [Button]
 
-    init(title: String, sub: String, buttons: [Button]) {
+    /// `chevron` marks a row whose menu item opens a submenu, which a custom view doesn't get for free.
+    /// `icon` goes in a column of its own on the left, with the text after it.
+    init(icon: String, title: String, sub: String, buttons: [Button], chevron: Bool = false) {
         self.buttons = buttons
         let name = NSTextField(labelWithString: title)
         name.font = .menuFont(ofSize: 0)
@@ -653,12 +808,23 @@ final class DisplayHeaderView: NSView {
         detail.font = .menuFont(ofSize: NSFont.smallSystemFontSize)
         detail.textColor = .secondaryLabelColor
         let textW = max(name.fittingSize.width, detail.fittingSize.width)
-        let width = max(260, 14 + textW + 12 + CGFloat(buttons.count) * 26 + 10)
+        let textX = DisplayHeaderView.textX
+        let width = max(260, textX + textW + 12 + CGFloat(buttons.count) * 26 + (chevron ? 16 : 0) + 10)
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: 38))
         autoresizingMask = .width
-        name.frame = NSRect(x: 14, y: 19, width: textW, height: 16)
-        detail.frame = NSRect(x: 14, y: 4, width: textW, height: 14)
-        [name, detail].forEach(addSubview)
+        name.frame = NSRect(x: textX, y: 19, width: textW, height: 16)
+        detail.frame = NSRect(x: textX, y: 4, width: textW, height: 14)
+        let image = NSImageView(frame: NSRect(x: 9, y: 9, width: 20, height: 20))
+        image.image = menuSymbol(icon); image.contentTintColor = .secondaryLabelColor
+        image.imageScaling = .scaleNone
+        [image, name, detail].forEach(addSubview)
+        if chevron {
+            let arrow = NSImageView(frame: NSRect(x: width - 22, y: 12, width: 12, height: 14))
+            arrow.image = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold))
+            arrow.contentTintColor = .tertiaryLabelColor; arrow.autoresizingMask = .minXMargin
+            addSubview(arrow)
+        }
         var x = width - 10
         for (i, b) in buttons.enumerated().reversed() {
             x -= 26
@@ -684,17 +850,23 @@ final class ModeItem: NSMenuItem { var displayID: CGDirectDisplayID = 0; var tar
 final class SliderView: NSView {
     let slider = NSSlider(value: 0, minValue: 0, maxValue: 100, target: nil, action: nil)
     let label = NSTextField(labelWithString: "")
+    private let icon = NSImageView()
+    /// The icon for a percentage, for a slider whose icon follows its value.
+    var symbolFor: ((Int) -> String)? { didSet { updateLabel() } }
     var onChange: ((Int) -> Void)?
     private(set) var touched = false
 
-    init(symbol: String, tip: String) {
+    /// `inset` is where the icon starts: by default in line with the text of the row above.
+    init(symbol: String, tip: String, inset: CGFloat = DisplayHeaderView.textX) {
         super.init(frame: NSRect(x: 0, y: 0, width: 260, height: 26))
         autoresizingMask = .width
         toolTip = tip
-        let icon = NSImageView(frame: NSRect(x: 30, y: 5, width: 16, height: 16))
+        // Left-aligned in a box wide enough for the widest one, so the icon doesn't shift as it changes.
+        icon.frame = NSRect(x: inset, y: 5, width: 20, height: 16)
+        icon.imageAlignment = .alignLeft; icon.imageScaling = .scaleNone
         icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tip)
         icon.contentTintColor = .secondaryLabelColor
-        slider.frame = NSRect(x: 52, y: 3, width: 260 - 52 - 52, height: 20)
+        slider.frame = NSRect(x: inset + 22, y: 3, width: 260 - (inset + 22) - 52, height: 20)
         slider.autoresizingMask = .width
         slider.controlSize = .small
         slider.isContinuous = true
@@ -712,7 +884,13 @@ final class SliderView: NSView {
     func show(_ value: Int, max: Int) {
         slider.maxValue = Double(max); slider.integerValue = value; slider.isEnabled = true; updateLabel()
     }
-    private func updateLabel() { label.stringValue = "\(Int((slider.doubleValue / slider.maxValue * 100).rounded()))%" }
+    private func updateLabel() {
+        let pct = Int((slider.doubleValue / slider.maxValue * 100).rounded())
+        label.stringValue = "\(pct)%"
+        if slider.isEnabled, let name = symbolFor?(pct), let image = NSImage(systemSymbolName: name, accessibilityDescription: toolTip) {
+            icon.image = image
+        }
+    }
     @objc private func changed() { touched = true; updateLabel(); onChange?(slider.integerValue) }
 }
 
@@ -839,7 +1017,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     /// What the menu shows that can change on its own while it's open.
-    var currentMenuState: String { "\(Displays.active()) \(Lid.isClosed) \(KeepAwake.isActive) \(KeepAwake.screenActive)" }
+    var currentMenuState: String { "\(Audio.defaultOutput() ?? 0) \(Audio.defaultInput() ?? 0) \(Displays.active()) \(Lid.isClosed) \(KeepAwake.isActive) \(KeepAwake.screenActive)" }
 
     /// Rebuild an open menu when displays, the lid or the power source changed. Only on a change,
     /// so a slider being dragged isn't torn down every tick.
@@ -857,10 +1035,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             let main = on && CGDisplayIsMain(d.id) != 0 ? " (\(L("main")))" : ""
 
             let lid = Displays.lidClosed(d)
-            let sub = on ? Modes.current(d.id).map { "\($0.sizeLabel) · \($0.hzLabel)" } ?? L("connected")
+            // The app behind a virtual display decides when it's there; no button to pull it away.
+            let managed = on && Displays.isAppManaged(d)
+            var sub = on ? Modes.current(d.id).map { "\($0.sizeLabel) · \($0.hzLabel)" } ?? L("connected")
                 : L(lid ? "lidClosed" : "disconnected")
+            if managed { sub += " · \(L("virtual"))" }
             let id = d.id
-            var buttons = lid ? [] : [DisplayHeaderView.Button(
+            var buttons = lid || managed ? [] : [DisplayHeaderView.Button(
                 symbol: on ? "cable.connector" : "cable.connector.slash", tip: on ? L("disconnect") : L("connect"),
                 tint: on ? .controlAccentColor : .secondaryLabelColor, action: { [weak self] in self?.toggle(id) })]
             if !on && !lid {
@@ -868,24 +1049,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                                      action: { [weak self] in self?.reset(id) }))
             }
             let header = NSMenuItem()
-            header.view = DisplayHeaderView(title: d.name + main, sub: sub, buttons: buttons)
+            header.view = DisplayHeaderView(icon: Displays.symbol(d), title: d.name + main, sub: sub, buttons: buttons)
             menu.addItem(header)
 
             if on {
                 let modes = NSMenuItem(title: L("modes"), action: nil, keyEquivalent: "")
                 modes.indentationLevel = 1; modes.submenu = modesMenu(d.id)
+                modes.image = menuSymbol("slider.horizontal.3")
                 menu.addItem(modes)
                 if let row = brightnessRow(d.id) { menu.addItem(row) }
             }
             menu.addItem(.separator())
         }
-        if let dev = Audio.defaultOutput(), let row = volumeRow(dev) {
-            menu.addItem(sectionHeader("\(L("volume")) · \(Audio.name(dev) ?? "")"))
-            menu.addItem(row)
-            menu.addItem(.separator())
-        }
+        // The pickers stay even when the current output has no volume to set, or there would be
+        // no way back from such a device.
+        let before = menu.numberOfItems
+        if let row = audioRow(input: false) { menu.addItem(row) }
+        if let dev = Audio.defaultOutput(), let row = volumeRow(dev) { menu.addItem(row) }
+        if let row = audioRow(input: true) { menu.addItem(row) }
+        if menu.numberOfItems > before { menu.addItem(.separator()) }
         let resetAll = NSMenuItem(title: L("resetConnections"), action: #selector(resetConnections), keyEquivalent: "r")
-        resetAll.target = self; resetAll.toolTip = L("resetAllTip")
+        resetAll.target = self
+        // A custom row like the ones around it: a plain item would sit further right, in line
+        // with the titles below that leave room for a checkmark. ⌘R still works through the item.
+        resetAll.view = DisplayHeaderView(icon: "arrow.triangle.2.circlepath", title: L("resetConnections"), sub: L("allDisplays") + " · ⌘R", buttons: [
+            .init(symbol: "arrow.clockwise", tip: L("resetAllTip"), tint: .secondaryLabelColor,
+                  action: { [weak self] in self?.resetConnections() })])
+        resetAll.view?.toolTip = L("resetAllTip")
         menu.addItem(resetAll)
         menu.addItem(.separator())
         menu.addItem(awakeRow())
@@ -901,6 +1091,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             login.attributedTitle = titled(L("launchAtLogin"), sub: L("needsApproval"))
         default: login.state = .off
         }
+        login.image = menuSymbol("arrow.up.forward.app")
         menu.addItem(login)
         let lang = NSMenuItem(title: L("language"), action: nil, keyEquivalent: "")
         let langMenu = NSMenu()
@@ -910,9 +1101,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             i.representedObject = code; i.target = self; i.state = code == curLang ? .on : .off
             langMenu.addItem(i)
         }
-        lang.submenu = langMenu
+        lang.submenu = langMenu; lang.image = menuSymbol("globe")
         menu.addItem(lang)
-        menu.addItem(NSMenuItem(title: L("quit"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        let quit = NSMenuItem(title: L("quit"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        quit.image = menuSymbol("power")
+        menu.addItem(quit)
     }
 
     /// Same look as a display row: status on the left, one icon per mode on the right, the
@@ -921,7 +1114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         let cur = KeepAwake.mode
         var sub = L(cur == .off ? "awakeOff" : KeepAwake.isActive ? "awakeActive" : "awakeIdle")
         if KeepAwake.needsHelper(cur) && !KeepAwake.helperInstalled { sub += " · \(L("awakeNoLid"))" }
-        return modeRow(title: "keepAwake", sub: sub, tip: "awakeTip", prefix: "awake", current: cur) { [weak self] m in
+        return modeRow(icon: "cup.and.saucer", title: "keepAwake", sub: sub, tip: "awakeTip", prefix: "awake", current: cur) { [weak self] m in
             self?.setAwake(m == KeepAwake.mode ? .off : m)
         }
     }
@@ -930,12 +1123,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     func screenRow() -> NSMenuItem {
         let cur = KeepAwake.screenMode
         let sub = L(cur == .off ? "awakeOff" : KeepAwake.screenActive ? "awakeActive" : "awakeIdle")
-        return modeRow(title: "keepScreen", sub: sub, tip: "screenTip", prefix: "screen", current: cur) { m in
+        return modeRow(icon: "lightbulb", title: "keepScreen", sub: sub, tip: "screenTip", prefix: "screen", current: cur) { m in
             DispatchQueue.main.async { KeepAwake.screenMode = m == KeepAwake.screenMode ? .off : m }
         }
     }
 
-    func modeRow(title: String, sub: String, tip: String, prefix: String, current: AwakeMode,
+    func modeRow(icon: String, title: String, sub: String, tip: String, prefix: String, current: AwakeMode,
                  pick: @escaping (AwakeMode) -> Void) -> NSMenuItem {
         // Later SF Symbols first, older fallbacks after.
         let modes: [(AwakeMode, [String], String)] = [(.always, ["infinity"], "Always"),
@@ -948,7 +1141,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                 action: { pick(m) })
         }
         let item = NSMenuItem()
-        item.view = DisplayHeaderView(title: L(title), sub: sub, buttons: buttons)
+        item.view = DisplayHeaderView(icon: icon, title: L(title), sub: sub, buttons: buttons)
         item.view?.toolTip = L(tip)
         return item
     }
@@ -971,6 +1164,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         return sub
     }
 
+    /// Output or input: the current device, and a submenu to pick another one.
+    func audioRow(input: Bool) -> NSMenuItem? {
+        let devices = Audio.devices(input: input)
+        guard !devices.isEmpty else { return nil }
+        let cur = Audio.defaultDevice(input: input)
+        let item = NSMenuItem(title: L(input ? "audioInput" : "audioOutput"), action: nil, keyEquivalent: "")
+        item.view = DisplayHeaderView(icon: input ? "mic.circle" : "speaker.wave.2.circle", title: item.title, sub: cur.flatMap(Audio.name) ?? "—", buttons: [], chevron: true)
+        let sub = NSMenu()
+        for dev in devices {
+            let i = NSMenuItem(title: Audio.name(dev) ?? "\(dev)", action: #selector(setAudioDevice(_:)), keyEquivalent: "")
+            i.target = self; i.tag = Int(dev); i.representedObject = input; i.state = dev == cur ? .on : .off
+            sub.addItem(i)
+        }
+        item.submenu = sub
+        return item
+    }
+
+    @objc func setAudioDevice(_ sender: NSMenuItem) {
+        guard let input = sender.representedObject as? Bool else { return }
+        if !Audio.setDefault(AudioObjectID(sender.tag), input: input) { alertLater(L("failed")) }
+    }
+
     func sliderItem(_ view: SliderView) -> NSMenuItem { let i = NSMenuItem(); i.view = view; return i }
 
     func brightnessRow(_ id: CGDirectDisplayID) -> NSMenuItem? {
@@ -988,6 +1203,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     func volumeRow(_ dev: AudioObjectID) -> NSMenuItem? {
         let view = SliderView(symbol: "speaker.wave.2", tip: L("volume"))
+        // Muted, then one more wave per third, as the system's own volume icon does.
+        view.symbolFor = { $0 == 0 ? "speaker.slash" : $0 < 34 ? "speaker.wave.1" : $0 < 67 ? "speaker.wave.2" : "speaker.wave.3" }
         if let v = Audio.volume(dev) {
             view.show(Int((v * 100).rounded()), max: 100)
             view.onChange = { Audio.setVolume(dev, Float($0) / 100) }
@@ -1038,7 +1255,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     // status bar isn't being torn down and relaid out while our menu is still tracking.
     func toggle(_ id: CGDirectDisplayID) {
         DispatchQueue.main.async {
-            if let err = Displays.set(id, enabled: !Displays.isEnabled(id)) { self.alertLater(err) }
+            let on = !Displays.isEnabled(id)
+            if let d = Displays.known().first(where: { $0.id == id }),
+               Displays.setSession(d, enabled: on, done: { [weak self] in if let err = $0 { self?.alert(err) } }) { return }
+            if let err = Displays.set(id, enabled: on) { self.alertLater(err) }
         }
     }
 
@@ -1184,7 +1404,14 @@ if args.isEmpty {
         guard args.count >= 2 else { usage() }
         let d = display(args[1])
         let target = args[0] == "on" ? true : args[0] == "off" ? false : !Displays.isEnabled(d.id)
-        if let err = Displays.set(d.id, enabled: target) { print(err); exit(2) }
+        // A Sidecar session answers a moment later; wait for it here, where nothing else is running.
+        var answer: String?? = nil
+        if Displays.setSession(d, enabled: target, done: { answer = .some($0) }) {
+            let limit = Date().addingTimeInterval(20)
+            while answer == nil && Date() < limit { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
+            if case .some(.some(let err)) = answer { print(err); exit(2) }
+            if answer == nil { print(L("failed")); exit(2) }
+        } else if let err = Displays.set(d.id, enabled: target) { print(err); exit(2) }
         print("\(d.name): \(L(target ? "connected" : "disconnected"))")
     case "modes":
         guard args.count >= 2 else { usage() }
