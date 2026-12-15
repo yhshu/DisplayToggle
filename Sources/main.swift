@@ -804,6 +804,7 @@ final class DisplayHeaderView: NSView {
     var highlights = false
     var onClick: (() -> Void)? { didSet { highlights = highlights || onClick != nil } }
     private var hover = false, shown = false
+    private var controls: [NSButton] = []
 
     /// `chevron` marks a row whose menu item opens a submenu, which a custom view doesn't get for free.
     /// `icon` goes in a column of its own on the left, with the text after it.
@@ -833,7 +834,7 @@ final class DisplayHeaderView: NSView {
             addSubview(arrow)
             highlights = true
         }
-        var x = width - 10
+        var x = width - 10 - (chevron ? 16 : 0)
         for (i, b) in buttons.enumerated().reversed() {
             x -= 26
             let btn = NSButton(image: NSImage(systemSymbolName: b.symbol, accessibilityDescription: b.tip) ?? NSImage(),
@@ -841,7 +842,7 @@ final class DisplayHeaderView: NSView {
             btn.isBordered = false; btn.imagePosition = .imageOnly
             btn.tag = i; btn.toolTip = b.tip; btn.contentTintColor = b.tint
             btn.frame = NSRect(x: x, y: 9, width: 24, height: 20); btn.autoresizingMask = .minXMargin
-            addSubview(btn)
+            addSubview(btn); controls.append(btn)
         }
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -884,6 +885,8 @@ final class DisplayHeaderView: NSView {
         detail.textColor = on ? text.withAlphaComponent(0.8) : .secondaryLabelColor
         image.contentTintColor = on ? text : .secondaryLabelColor
         arrow.contentTintColor = on ? text : .tertiaryLabelColor
+        // An accent-colored button would vanish into the highlight.
+        for b in controls { b.contentTintColor = on ? text : buttons[b.tag].tint }
     }
 }
 
@@ -1092,16 +1095,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                                      action: { [weak self] in self?.reset(id) }))
             }
             let header = NSMenuItem()
-            header.view = DisplayHeaderView(icon: Displays.symbol(d), title: d.name + main, sub: sub, buttons: buttons)
+            // The row shows the current mode, so it is also the way to the others.
+            header.view = DisplayHeaderView(icon: Displays.symbol(d), title: d.name + main, sub: sub, buttons: buttons, chevron: on)
+            if on { header.title = d.name; header.submenu = modesMenu(d.id); header.view?.toolTip = L("modes") }
             menu.addItem(header)
 
-            if on {
-                let modes = NSMenuItem(title: L("modes"), action: nil, keyEquivalent: "")
-                modes.indentationLevel = 1; modes.submenu = modesMenu(d.id)
-                modes.image = menuSymbol("slider.horizontal.3")
-                menu.addItem(modes)
-                if let row = brightnessRow(d.id) { menu.addItem(row) }
-            }
+            if on, let row = brightnessRow(d.id) { menu.addItem(row) }
             menu.addItem(.separator())
         }
         // The pickers stay even when the current output has no volume to set, or there would be
