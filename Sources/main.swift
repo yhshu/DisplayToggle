@@ -797,14 +797,21 @@ final class DisplayHeaderView: NSView {
     static let textX: CGFloat = 32
     struct Button { let symbol: String; let tip: String; let tint: NSColor; let action: () -> Void }
     private let buttons: [Button]
+    private let name: NSTextField, detail: NSTextField, image = NSImageView(), arrow = NSImageView()
+    /// Set for a row that does something as a whole (opens a submenu, or runs `onClick`): it then
+    /// lights up under the pointer like a standard menu item. Rows that only carry buttons don't,
+    /// since nothing happens when the row itself is clicked.
+    var highlights = false
+    var onClick: (() -> Void)? { didSet { highlights = highlights || onClick != nil } }
+    private var hover = false, shown = false
 
     /// `chevron` marks a row whose menu item opens a submenu, which a custom view doesn't get for free.
     /// `icon` goes in a column of its own on the left, with the text after it.
     init(icon: String, title: String, sub: String, buttons: [Button], chevron: Bool = false) {
         self.buttons = buttons
-        let name = NSTextField(labelWithString: title)
+        name = NSTextField(labelWithString: title)
         name.font = .menuFont(ofSize: 0)
-        let detail = NSTextField(labelWithString: sub)
+        detail = NSTextField(labelWithString: sub)
         detail.font = .menuFont(ofSize: NSFont.smallSystemFontSize)
         detail.textColor = .secondaryLabelColor
         let textW = max(name.fittingSize.width, detail.fittingSize.width)
@@ -814,16 +821,17 @@ final class DisplayHeaderView: NSView {
         autoresizingMask = .width
         name.frame = NSRect(x: textX, y: 19, width: textW, height: 16)
         detail.frame = NSRect(x: textX, y: 4, width: textW, height: 14)
-        let image = NSImageView(frame: NSRect(x: 9, y: 9, width: 20, height: 20))
+        image.frame = NSRect(x: 9, y: 9, width: 20, height: 20)
         image.image = menuSymbol(icon); image.contentTintColor = .secondaryLabelColor
         image.imageScaling = .scaleNone
         [image, name, detail].forEach(addSubview)
         if chevron {
-            let arrow = NSImageView(frame: NSRect(x: width - 22, y: 12, width: 12, height: 14))
+            arrow.frame = NSRect(x: width - 22, y: 12, width: 12, height: 14)
             arrow.image = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)?
                 .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold))
             arrow.contentTintColor = .tertiaryLabelColor; arrow.autoresizingMask = .minXMargin
             addSubview(arrow)
+            highlights = true
         }
         var x = width - 10
         for (i, b) in buttons.enumerated().reversed() {
@@ -841,6 +849,41 @@ final class DisplayHeaderView: NSView {
     @objc private func clicked(_ sender: NSButton) {
         enclosingMenuItem?.menu?.cancelTracking()
         buttons[sender.tag].action()
+    }
+
+    // The menu marks the item as highlighted (also when it's reached with the arrow keys, or while
+    // its submenu is open); the pointer is tracked as well, so the row is redrawn when it moves.
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        guard highlights else { return }
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                       owner: self, userInfo: nil))
+    }
+    override func mouseEntered(with event: NSEvent) { hover = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { hover = false; needsDisplay = true }
+    override func viewDidMoveToWindow() { hover = false; needsDisplay = true }
+
+    override func mouseUp(with event: NSEvent) {
+        guard let onClick, bounds.contains(convert(event.locationInWindow, from: nil)) else { return super.mouseUp(with: event) }
+        enclosingMenuItem?.menu?.cancelTracking()
+        onClick()
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let on = highlights && (hover || enclosingMenuItem?.isHighlighted == true)
+        if on {
+            // The shape and color of a standard item's highlight.
+            NSColor.selectedContentBackgroundColor.setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 5, dy: 0), xRadius: 5, yRadius: 5).fill()
+        }
+        guard on != shown else { return }
+        shown = on
+        let text = NSColor.selectedMenuItemTextColor
+        name.textColor = on ? text : .labelColor
+        detail.textColor = on ? text.withAlphaComponent(0.8) : .secondaryLabelColor
+        image.contentTintColor = on ? text : .secondaryLabelColor
+        arrow.contentTintColor = on ? text : .tertiaryLabelColor
     }
 }
 
@@ -1072,9 +1115,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         resetAll.target = self
         // A custom row like the ones around it: a plain item would sit further right, in line
         // with the titles below that leave room for a checkmark. ⌘R still works through the item.
-        resetAll.view = DisplayHeaderView(icon: "arrow.triangle.2.circlepath", title: L("resetConnections"), sub: L("allDisplays") + " · ⌘R", buttons: [
-            .init(symbol: "arrow.clockwise", tip: L("resetAllTip"), tint: .secondaryLabelColor,
-                  action: { [weak self] in self?.resetConnections() })])
+        resetAll.view = DisplayHeaderView(icon: "arrow.triangle.2.circlepath", title: L("resetConnections"), sub: L("allDisplays") + " · ⌘R", buttons: [])
+        (resetAll.view as? DisplayHeaderView)?.onClick = { [weak self] in self?.resetConnections() }
         resetAll.view?.toolTip = L("resetAllTip")
         menu.addItem(resetAll)
         menu.addItem(.separator())
