@@ -644,10 +644,25 @@ enum KeepAwake {
         set { UserDefaults.standard.set(newValue.rawValue, forKey: screenKey); update() }
     }
 
+    /// Whether macOS is running off the battery. This is what the system itself acts on (lid-closed
+    /// sleep, the low-battery cutoff), so the mechanism follows it; the modes follow `pluggedIn()`.
     static func onBattery() -> Bool {
         guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
               let type = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() else { return false }
         return type as String == kIOPMBatteryPowerKey
+    }
+
+    /// Whether a power adapter is attached, even one the Mac isn't drawing from. Charge limiters
+    /// such as AlDente can switch the adapter off to discharge: macOS then reports battery power and
+    /// no external power (`ExternalConnected`, `IOPSCopyExternalPowerAdapterDetails` all say so),
+    /// but the battery still lists the adapter it negotiated with until the cable is pulled.
+    static func pluggedIn() -> Bool {
+        if !onBattery() { return true }
+        let svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+        guard svc != 0 else { return false }
+        defer { IOObjectRelease(svc) }
+        let raw = IORegistryEntryCreateCFProperty(svc, "AppleRawAdapterDetails" as CFString, nil, 0)?.takeRetainedValue()
+        return (raw as? [Any])?.isEmpty == false
     }
 
     /// Whether any battery is at or below 10%. Below that we stop disabling sleep, so a closed Mac
@@ -671,8 +686,8 @@ enum KeepAwake {
         switch m {
         case .off: return false
         case .always: return true
-        case .battery: return onBattery()
-        case .ac: return !onBattery()
+        case .battery: return !pluggedIn()
+        case .ac: return pluggedIn()
         }
     }
 
@@ -721,7 +736,8 @@ enum KeepAwake {
     }
 
     /// Whether a mode can be active on battery, where only `pmset disablesleep` survives a closed lid.
-    static func needsHelper(_ m: AwakeMode) -> Bool { m == .always || m == .battery }
+    /// Plugged In counts only while the attached adapter is switched off (see `pluggedIn`).
+    static func needsHelper(_ m: AwakeMode) -> Bool { m == .always || m == .battery || (m == .ac && onBattery() && pluggedIn()) }
 
     @discardableResult
     private static func run(_ path: String, _ args: [String]) -> Bool {
